@@ -113,6 +113,13 @@ BRAND_MAP = {
 # unknown facilities still fail the publication gate and alert the operator.
 KNOWN_FACILITY_OVERRIDES = [
     {
+        "Depot Name": "PnD_Vikhroli",
+        "Location Name": "Dark Store",
+        "Location type": "Non 3PL",
+        "check 1": "No",
+        "Inventory Check": "Yes",
+    },
+    {
         "Depot Name": "SL_MH_BOM",
         "Location Name": "Mumbai",
         "Location type": "Non 3PL",

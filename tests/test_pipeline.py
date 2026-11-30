@@ -74,6 +74,14 @@ class InventoryPipelineTests(unittest.TestCase):
         self.assertEqual(row["check 1"], "YES")
         self.assertEqual(row["Inventory Check"], "Yes")
 
+    def test_pnd_vikhroli_is_inventory_eligible_but_not_for_sale(self) -> None:
+        master = load_location_master(self.master).set_index("Depot Name")
+        self.assertEqual(
+            master.loc["PnD_Vikhroli", ["Location Name", "Location type", "check 1", "Inventory Check"]].tolist(),
+            ["Dark Store", "Non 3PL", "No", "Yes"],
+        )
+        self.assertNotIn("PnD_Unconfirmed", master.index)
+
     def _fg_source(self) -> Path:
         path = self.root / "FG INVENTORY REPORT_07082026102314.csv"
         rows = [

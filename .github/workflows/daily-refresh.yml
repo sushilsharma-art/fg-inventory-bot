@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "source_fetcher.py"
+      - "refresh_schedule.py"
       - "config/config_bundle.enc.json"
   workflow_dispatch:
     inputs:
@@ -30,9 +31,11 @@ on:
         default: false
         type: boolean
   schedule:
-    # GitHub schedules use UTC. Retry from 10:45 AM through 2:15 PM IST;
-    # every later run exits quickly once today's verified snapshot exists.
-    - cron: "15,45 5-8 * * *"
+    # 05:30 UTC is exactly 11:00 AM IST. Keep independent, gated retries
+    # during the day in case exports arrive late or a GitHub run is delayed.
+    - cron: "30 5 * * *"
+    - cron: "47 5,6,8 * * *"
+    - cron: "13 6,10,14 * * *"
 
 concurrency:
   group: fg-inventory-production
@@ -48,20 +51,32 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      should_build: ${{ steps.schedule.outputs.should_build }}
+      run_date: ${{ steps.schedule.outputs.run_date }}
     steps:
       - name: Check out bot
         uses: actions/checkout@v4
 
+      - name: Check the IST refresh window and live date
+        id: schedule
+        env:
+          INPUT_RUN_DATE: ${{ inputs.run_date }}
+        run: python3 refresh_schedule.py
+
       - name: Set up Python
+        if: steps.schedule.outputs.should_build == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install runtime
+        if: steps.schedule.outputs.should_build == 'true'
         run: python -m pip install -r requirements.txt
 
       - name: Restore durable secondary-sales history
+        if: steps.schedule.outputs.should_build == 'true'
         uses: actions/cache@v4
         with:
           path: data/secondary_sales_history.sqlite
@@ -70,7 +85,7 @@ jobs:
             fg-secondary-history-${{ runner.os }}-
 
       - name: Refresh Tableau workbook now
-        if: ${{ inputs.refresh_tableau_source == true }}
+        if: steps.schedule.outputs.should_build == 'true' && inputs.refresh_tableau_source == true
         env:
           TABLEAU_PAT_NAME: ${{ secrets.TABLEAU_PAT_NAME }}
           TABLEAU_PAT_SECRET: ${{ secrets.TABLEAU_PAT_SECRET }}
@@ -80,6 +95,7 @@ jobs:
         run: python tableau_downloader.py --refresh-workbook-now --wait-timeout 900
 
       - name: Build and validate current snapshot
+        if: steps.schedule.outputs.should_build == 'true'
         env:
           FG_BOT_PASSCODE: ${{ secrets.FG_BOT_PASSCODE }}
           FG_BOT_LOGIN_PASSCODE: ${{ secrets.FG_BOT_LOGIN_PASSCODE }}
@@ -103,7 +119,7 @@ jobs:
           FG_BOT_SECONDARY_OVERRIDE_B64_7: ${{ secrets.FG_BOT_SECONDARY_OVERRIDE_B64_7 }}
           FG_BOT_SECONDARY_OVERRIDE_B64_8: ${{ secrets.FG_BOT_SECONDARY_OVERRIDE_B64_8 }}
           FG_BOT_SECONDARY_OVERRIDE_B64_9: ${{ secrets.FG_BOT_SECONDARY_OVERRIDE_B64_9 }}
-          INPUT_RUN_DATE: ${{ inputs.run_date }}
+          INPUT_RUN_DATE: ${{ steps.schedule.outputs.run_date }}
           INPUT_FORCE: ${{ inputs.force_rebuild }}
           INPUT_REQUIRE_CHANNEL_SALES: ${{ inputs.require_channel_sales }}
         shell: bash
@@ -117,19 +133,23 @@ jobs:
           # must never block fresh inventory.
           args=(--refresh-tableau --refresh-channel-sales)
           if [[ -n "$INPUT_RUN_DATE" ]]; then args+=(--date "$INPUT_RUN_DATE"); fi
-          if [[ "$INPUT_FORCE" == "true" ]]; then args+=(--force); fi
+          if [[ "$INPUT_FORCE" == "true" || "$GITHUB_EVENT_NAME" == "push" ]]; then
+            args+=(--force)
+          fi
           if [[ "$INPUT_REQUIRE_CHANNEL_SALES" == "true" ]]; then
             args+=(--require-channel-sales)
           fi
           python cloud_runner.py "${args[@]}"
 
       - name: Validate mobile chat replies
+        if: steps.schedule.outputs.should_build == 'true'
         env:
           FG_BOT_PASSCODE: ${{ secrets.FG_BOT_PASSCODE }}
           FG_BOT_LOGIN_PASSCODE: ${{ secrets.FG_BOT_LOGIN_PASSCODE }}
         run: node tests/validate_chat.mjs
 
       - name: Record one successful daily heartbeat
+        if: steps.schedule.outputs.should_build == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -147,7 +167,7 @@ jobs:
           fi
 
       - name: Upload audit evidence
-        if: always()
+        if: always() && steps.schedule.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: fg-inventory-run-${{ github.run_id }}
@@ -156,20 +176,29 @@ jobs:
           retention-days: 30
 
       - name: Configure Pages
+        if: steps.schedule.outputs.should_build == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload verified site
+        if: steps.schedule.outputs.should_build == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Guard against a delayed deployment crossing midnight
+        if: github.event_name != 'workflow_dispatch' || inputs.run_date == ''
+        env:
+          REPORT_DATE: ${{ needs.build.outputs.run_date }}
+        run: test "$(TZ=Asia/Kolkata date +%F)" = "$REPORT_DATE"
+
       - name: Publish verified snapshot
         id: deployment
         uses: actions/deploy-pages@v4

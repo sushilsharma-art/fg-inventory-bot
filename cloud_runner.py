@@ -249,6 +249,7 @@ def _status(
     generated_at: str,
     payload_hash: str | None,
     details: dict | None = None,
+    quality: dict | None = None,
 ) -> dict:
     value = {
         "status": state,
@@ -259,6 +260,16 @@ def _status(
     }
     if details:
         value["details"] = details
+    if quality and quality.get("publication_gate") == "passed":
+        fg_gaps = quality.get("fg", {}).get("unmapped_facilities")
+        shelf_gaps = quality.get("shelfwise", {}).get("unmapped_facilities")
+        if fg_gaps == 0 and shelf_gaps == 0:
+            # Public monitoring needs the gate result, not the private audit.
+            value["audit"] = {
+                "publication_gate": "passed",
+                "fg_unmapped_facilities": 0,
+                "shelfwise_unmapped_facilities": 0,
+            }
     return value
 
 
@@ -342,6 +353,7 @@ def main() -> int:
             run_date=run_date,
             generated_at=datetime.now(IST).isoformat(),
             payload_hash=digest,
+            quality=previous.get("quality"),
         )
         _atomic_json(args.site_dir / "status.json", status)
         _atomic_json(
@@ -558,6 +570,7 @@ def main() -> int:
         run_date=run_date,
         generated_at=generated_at,
         payload_hash=digest,
+        quality=quality,
     )
     audit_details = {
             "skus": len(payload["skus"]),

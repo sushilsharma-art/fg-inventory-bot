@@ -27,8 +27,8 @@ jobs:
 
           # A delayed prior-day GitHub cron can arrive after midnight. Never
           # request today's files before the operational exports are available.
-          if (( 10#$local_hhmm < 1030 )); then
-            echo "It is $local_hhmm IST; current-date source checks begin at 10:30 IST."
+          if (( 10#$local_hhmm < 1100 )); then
+            echo "It is $local_hhmm IST; cloud recovery begins at 11:00 AM IST."
             exit 0
           fi
 
@@ -44,7 +44,9 @@ jobs:
                   headers={"Cache-Control": "no-cache", "User-Agent": "fg-bot-watchdog"},
               )
               with urllib.request.urlopen(request, timeout=20) as response:
-                  print(json.load(response).get("report_date", ""))
+                  status = json.load(response)
+                  if status.get("status") in {"success", "already-current"} and status.get("payload_sha256"):
+                      print(status.get("report_date", ""))
           except Exception:
               print("")
           PY

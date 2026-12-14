@@ -2,6 +2,10 @@ name: FG Inventory Refresh Watchdog
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "state/refresh_request.json"
   schedule:
     # Independent fallback checks every 30 minutes from 10:58 AM through
     # 2:28 PM IST. These avoid the top of the UTC hour, when GitHub schedules

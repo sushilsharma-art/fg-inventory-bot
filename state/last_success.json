@@ -1,1 +1,1 @@
-{"status":"success","report_date":"2026-12-14","generated_at":"2026-12-14T17:19:04.682245+05:30","timezone":"Asia/Kolkata","payload_sha256":"d1cd2843393e4a1f76d8219b7fa7a850a57b4efcdde67ff90c412573fac7b751"}
+{"status":"success","report_date":"2026-12-14","generated_at":"2026-12-14T17:32:58.151593+05:30","timezone":"Asia/Kolkata","payload_sha256":"139c9f346bc28686ad4b570b479b60f31e322cddab81d462ba9e8af566e53e62","audit":{"publication_gate":"passed","fg_unmapped_facilities":0,"shelfwise_unmapped_facilities":0}}

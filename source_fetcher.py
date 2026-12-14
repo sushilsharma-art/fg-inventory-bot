@@ -10,12 +10,16 @@ mailbox token. All downloads are staged and promoted only after validation.
 from __future__ import annotations
 
 import base64
+import csv
 import html
 import os
 import re
+import tempfile
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -93,7 +97,8 @@ REPORTS = (
         min_size=5_000_000,
         min_rows=10_000,
         scan_windows=(
-            (time(9, 45), time(10, 10)),
+            (time(10, 0), time(10, 20)),
+            (time(9, 45), time(9, 59, 59)),
             (time(10, 45), time(11, 5)),
         ),
     ),
@@ -101,6 +106,8 @@ REPORTS = (
 
 URL_PROBE_WORKERS = 16
 URL_PROBE_BATCH_SECONDS = 120
+IST = timezone(timedelta(hours=5, minutes=30))
+OWN_REQUIRED_EXPORT_DATE = date(2026, 8, 14)
 CHANNEL_SALES_PUBLIC_EXPORT_URL = (
     "https://docs.google.com/spreadsheets/d/"
     "1eaCVGTs_3p3xnO9ujuF95POPVUIRWZlZhi3RsA3Foqo/export?format=xlsx"
@@ -134,7 +141,7 @@ def _url_exists(url: str) -> bool:
         return False
 
 
-def scan_cloudfront(spec: ReportSpec, run_date: date) -> str:
+def _scan_cloudfront_candidates(spec: ReportSpec, run_date: date) -> Iterator[str]:
     # Probe newest timestamps first in bounded batches. Submitting an entire
     # multi-hour window at once can trigger CloudFront throttling and miss a
     # valid export. Window order remains significant so each report can put
@@ -161,11 +168,17 @@ def scan_cloudfront(spec: ReportSpec, run_date: date) -> str:
                     stamp, url = futures[future]
                     if future.result():
                         hits.append((stamp, url))
-            if hits:
-                return sorted(hits)[-1][1]
-    raise RuntimeError(
-        f"No current-date {spec.label} export was found in the approved windows."
-    )
+            for _, url in sorted(hits, reverse=True):
+                yield url
+
+
+def scan_cloudfront(spec: ReportSpec, run_date: date) -> str:
+    candidate = next(_scan_cloudfront_candidates(spec, run_date), None)
+    if candidate is None:
+        raise RuntimeError(
+            f"No current-date {spec.label} export was found in the approved windows."
+        )
+    return candidate
 
 
 def verify_csv(path: Path, spec: ReportSpec, run_date: date) -> dict[str, object]:
@@ -201,6 +214,14 @@ def verify_csv(path: Path, spec: ReportSpec, run_date: date) -> dict[str, object
         )
     if failures:
         raise ValueError(f"Invalid {spec.label} file {path.name}: " + "; ".join(failures))
+    if spec.key == "sale_orders" and run_date >= OWN_REQUIRED_EXPORT_DATE:
+        with path.open(encoding="utf-8-sig", newline="", errors="replace") as handle:
+            orders = csv.DictReader(handle)
+            if not any(
+                str(row.get("Item Type Brand", "")).strip().casefold() == "own"
+                for row in orders
+            ):
+                raise ValueError(f"Incomplete {spec.label} file {path.name}: no OWN brand rows")
     return {
         "file": path.name,
         "source_timestamp": source_stamp.isoformat(),
@@ -224,9 +245,8 @@ def download_and_verify(
             return destination, verify_csv(destination, spec, run_date)
         except ValueError:
             pass
-    partial = destination.with_suffix(destination.suffix + ".part")
-    partial.unlink(missing_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(prefix=".source-", dir=output_dir) as staging:
+        staged = Path(staging) / filename
         with requests.get(
             url,
             stream=True,
@@ -234,15 +254,13 @@ def download_and_verify(
             timeout=(10, 240),
         ) as response:
             response.raise_for_status()
-            with partial.open("wb") as handle:
+            with staged.open("wb") as handle:
                 for chunk in response.iter_content(1024 * 1024):
                     if chunk:
                         handle.write(chunk)
-        partial.replace(destination)
-        return destination, verify_csv(destination, spec, run_date)
-    except Exception:
-        partial.unlink(missing_ok=True)
-        raise
+        checks = verify_csv(staged, spec, run_date)
+        staged.replace(destination)
+        return destination, checks
 
 
 def _decode_part(value: str | None) -> str:
@@ -281,16 +299,17 @@ def _gmail_access_token() -> str | None:
     return str(token_response.json()["access_token"])
 
 
-def gmail_export_urls(run_date: date) -> dict[str, str]:
-    """Return exact current-date URLs when optional Gmail OAuth is configured."""
+def gmail_export_urls(run_date: date) -> dict[str, list[str]]:
+    """Return all successful exact-date candidates, newest first."""
     token = _gmail_access_token()
     if not token:
         return {}
     headers = {"Authorization": f"Bearer {token}"}
-    next_date = run_date + timedelta(days=1)
+    start = datetime.combine(run_date, time.min, tzinfo=IST)
+    end = start + timedelta(days=1)
     query = (
-        f"after:{run_date:%Y/%m/%d} before:{next_date:%Y/%m/%d} "
-        "from:(noreply@e.unicommerce.com)"
+        f"after:{int(start.timestamp())} before:{int(end.timestamp())} "
+        'from:noreply@e.unicommerce.com subject:"Export Job Complete"'
     )
     listing = requests.get(
         "https://gmail.googleapis.com/gmail/v1/users/me/messages",
@@ -299,7 +318,7 @@ def gmail_export_urls(run_date: date) -> dict[str, str]:
         timeout=30,
     )
     listing.raise_for_status()
-    urls: dict[str, str] = {}
+    urls: dict[str, set[str]] = {}
     url_pattern = re.compile(r"https://dawxwb4zstkgp\.cloudfront\.net/[^\s\"'<>]+")
     for message in listing.json().get("messages", []):
         detail = requests.get(
@@ -310,6 +329,8 @@ def gmail_export_urls(run_date: date) -> dict[str, str]:
         )
         detail.raise_for_status()
         content = html.unescape(_gmail_text(detail.json().get("payload", {})))
+        if not re.search(r"\bstatus\s*:\s*successful\b", re.sub(r"<[^>]+>", " ", content), re.I):
+            continue
         for raw_url in url_pattern.findall(content):
             url = raw_url.rstrip(").,;")
             filename = unquote(Path(urlparse(url).path).name)
@@ -323,10 +344,11 @@ def gmail_export_urls(run_date: date) -> dict[str, str]:
                     continue
                 stamp = datetime.strptime(match.group(1), "%d%m%Y%H%M%S")
                 if stamp.date() == run_date:
-                    existing = urls.get(spec.key)
-                    if not existing or filename > unquote(Path(urlparse(existing).path).name):
-                        urls[spec.key] = url
-    return urls
+                    urls.setdefault(spec.key, set()).add(url)
+    return {
+        key: sorted(values, key=lambda url: unquote(Path(urlparse(url).path).name), reverse=True)
+        for key, values in urls.items()
+    }
 
 
 def _gmail_parts(payload: dict) -> list[dict]:
@@ -511,19 +533,44 @@ def fetch_current_sources(
     channel_sales_lookback_days: int = 0,
     require_channel_sales: bool = True,
 ) -> tuple[dict[str, Path], dict[str, dict[str, object]]]:
-    gmail_urls = gmail_export_urls(run_date)
+    try:
+        gmail_urls = gmail_export_urls(run_date)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        gmail_urls = {}
+        gmail_warning = type(exc).__name__
+    else:
+        gmail_warning = None
     paths: dict[str, Path] = {}
     evidence: dict[str, dict[str, object]] = {}
     for spec in REPORTS:
-        url = gmail_urls.get(spec.key)
-        discovery = "Gmail exact export URL"
-        if not url:
-            url = scan_cloudfront(spec, run_date)
-            discovery = "CloudFront timestamp scan"
-        path, checks = download_and_verify(url, spec, output_dir, run_date)
-        checks["discovery"] = discovery
-        paths[spec.key] = path
-        evidence[spec.key] = checks
+        attempted: set[str] = set()
+        rejected: list[str] = []
+        candidates = chain(
+            ((url, "Gmail exact export URL") for url in gmail_urls.get(spec.key, [])),
+            ((url, "CloudFront timestamp scan") for url in _scan_cloudfront_candidates(spec, run_date)),
+        )
+        for url, discovery in candidates:
+            if url in attempted:
+                continue
+            attempted.add(url)
+            try:
+                path, checks = download_and_verify(url, spec, output_dir, run_date)
+            except (ValueError, requests.RequestException) as exc:
+                filename = unquote(Path(urlparse(url).path).name)
+                reason = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
+                rejected.append(f"{filename}: {reason}")
+                continue
+            checks["discovery"] = discovery
+            if rejected:
+                checks["rejected_candidates"] = rejected
+            if gmail_warning:
+                checks["gmail_lookup_warning"] = gmail_warning
+            paths[spec.key] = path
+            evidence[spec.key] = checks
+            break
+        else:
+            detail = "; ".join(rejected) if rejected else "No export was found in the approved windows."
+            raise RuntimeError(f"No valid current-date {spec.label} for {run_date}: {detail}")
     if include_channel_sales:
         gmail_error: Exception | None = None
         try:

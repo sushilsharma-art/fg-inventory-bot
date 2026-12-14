@@ -1,6 +1,13 @@
 name: FG Inventory Daily Cloud Refresh
 
 on:
+  # Apply a validated source-selection or encrypted mapping correction without
+  # a person signing in to dispatch the already-scheduled workflow.
+  push:
+    branches: [main]
+    paths:
+      - "source_fetcher.py"
+      - "config/config_bundle.enc.json"
   workflow_dispatch:
     inputs:
       run_date:
